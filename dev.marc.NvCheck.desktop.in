@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=NVIDIA Driver Check
+GenericName=Flatpak NVIDIA Driver Checker
+Comment=Check that the Flatpak NVIDIA driver extension matches the host driver
+Exec=@BINDIR@/nvcheck-gui
+Icon=dev.marc.NvCheck
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=nvidia;driver;flatpak;gpu;
+StartupNotify=true
+StartupWMClass=dev.marc.NvCheck

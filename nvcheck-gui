@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Check that the Flatpak NVIDIA driver extension matches the host driver.
+
+A mismatch makes Flatpak apps (Faugus, Steam) fall back to llvmpipe software
+rendering, which shows up as games launching and immediately quitting.
+"""
+
+import re
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
+
+APP_ID = "dev.marc.NvCheck"
+REMOTE = "flathub"
+BASE = "org.freedesktop.Platform"
+
+
+def host_driver():
+    """Return the host NVIDIA driver version, e.g. '595.84', or None."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    version = out.stdout.strip().splitlines()
+    if not version or not re.fullmatch(r"[\d.]+", version[0].strip()):
+        return None
+    return version[0].strip()
+
+
+def installed_extensions():
+    """Return the set of installed system Flatpak refs."""
+    try:
+        out = subprocess.run(
+            ["flatpak", "list", "--system", "--columns=application"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if out.returncode != 0:
+        return set()
+    return {line.strip() for line in out.stdout.splitlines() if line.strip()}
+
+
+def scan():
+    """Compare host driver against installed extensions.
+
+    Returns a dict with the driver version, the two refs we need, and which of
+    them are missing. `driver` is None when nvidia-smi gave us nothing.
+    """
+    driver = host_driver()
+    if driver is None:
+        return {"driver": None, "refs": [], "missing": []}
+    suffix = "nvidia-" + driver.replace(".", "-")
+    refs = [f"{BASE}.GL.{suffix}", f"{BASE}.GL32.{suffix}"]
+    have = installed_extensions()
+    return {
+        "driver": driver,
+        "refs": refs,
+        "missing": [ref for ref in refs if ref not in have],
+    }
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="NVIDIA Flatpak Check")
+        # Width 560 keeps the longest extension ref on one line (it measures
+        # 532px); height -1 lets the window take its natural height so the
+        # details never start out needing a scroll.
+        self.set_default_size(560, -1)
+        self.busy = False
+
+        self.status = Adw.StatusPage()
+
+        self.detail = Gtk.Label(xalign=0, selectable=True, wrap=True)
+        self.detail.add_css_class("monospace")
+        self.detail.add_css_class("dim-label")
+
+        self.log = Gtk.TextView(
+            editable=False, cursor_visible=False, monospace=True,
+            left_margin=8, right_margin=8, top_margin=8, bottom_margin=8,
+        )
+        log_scroll = Gtk.ScrolledWindow(min_content_height=140, vexpand=True)
+        log_scroll.set_child(self.log)
+        self.log_frame = Gtk.Frame(child=log_scroll, visible=False, margin_top=12)
+
+        self.sync_button = Gtk.Button(label="Sync Now", visible=False, halign=Gtk.Align.CENTER)
+        self.sync_button.add_css_class("suggested-action")
+        self.sync_button.add_css_class("pill")
+        self.sync_button.connect("clicked", self.on_sync)
+
+        self.spinner = Gtk.Spinner(visible=False, halign=Gtk.Align.CENTER)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_start=24, margin_end=24, margin_bottom=24)
+        body.append(self.detail)
+        body.append(self.sync_button)
+        body.append(self.spinner)
+        body.append(self.log_frame)
+        self.status.set_child(body)
+
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Re-check")
+        refresh.connect("clicked", lambda _b: self.refresh())
+        header = Adw.HeaderBar()
+        header.pack_start(refresh)
+
+        # AdwStatusPage already scrolls internally, so it goes in directly --
+        # wrapping it in another ScrolledWindow just nests two scrollers and
+        # hides the real one from size negotiation.
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.set_content(self.status)
+        self.set_content(view)
+
+        self.refresh()
+
+    def refresh(self):
+        """Re-scan and repaint. No-op while a sync is running."""
+        if self.busy:
+            return
+        result = scan()
+        self.refs_to_install = result["missing"]
+
+        if result["driver"] is None:
+            self.status.set_icon_name("dialog-question-symbolic")
+            self.status.set_title("No NVIDIA driver found")
+            self.status.set_description(
+                "nvidia-smi did not report a driver version. If this machine has "
+                "an NVIDIA card, the driver may have failed to load."
+            )
+            self.detail.set_visible(False)
+            self.sync_button.set_visible(False)
+            GLib.idle_add(self.fit_to_content)
+            return
+
+        self.detail.set_visible(True)
+        lines = [f"Host driver       {result['driver']}"]
+        for ref in result["refs"]:
+            mark = "missing" if ref in result["missing"] else "installed"
+            lines.append(f"{ref}  [{mark}]")
+        self.detail.set_label("\n".join(lines))
+
+        if result["missing"]:
+            self.status.set_icon_name("dialog-warning-symbolic")
+            self.status.set_title("Driver mismatch")
+            self.status.set_description(
+                "Flatpak apps will fall back to llvmpipe software rendering. "
+                "Games may launch and immediately quit."
+            )
+            self.sync_button.set_visible(True)
+        else:
+            self.status.set_icon_name("emblem-ok-symbolic")
+            self.status.set_title("Drivers in sync")
+            self.status.set_description(
+                f"Flatpak has the matching extension for driver {result['driver']}."
+            )
+            self.sync_button.set_visible(False)
+
+        GLib.idle_add(self.fit_to_content)
+
+    def fit_to_content(self):
+        """Grow the window if the status page no longer fits inside it.
+
+        Only ever grows, so a window the user made bigger is left alone.
+        """
+        if not self.get_mapped():
+            return  # No allocation yet; the -1 default height covers this.
+        width = self.get_width()
+        chrome = self.get_height() - self.status.get_height()
+        needed = self.status.measure(Gtk.Orientation.VERTICAL, width)[1] + chrome
+        if needed > self.get_height():
+            self.set_default_size(width, needed)
+
+    def append_log(self, text):
+        buf = self.log.get_buffer()
+        buf.insert(buf.get_end_iter(), text)
+        self.log.scroll_to_mark(buf.create_mark(None, buf.get_end_iter(), False), 0, False, 0, 0)
+
+    def on_sync(self, _button):
+        """Install the missing extensions. Flatpak raises its own polkit prompt."""
+        self.busy = True
+        self.sync_button.set_visible(False)
+        self.spinner.set_visible(True)
+        self.spinner.start()
+        self.log.get_buffer().set_text("")
+        self.log_frame.set_visible(True)
+        self.status.set_title("Syncing…")
+        self.status.set_description("Authorize the system install when prompted.")
+        GLib.idle_add(self.fit_to_content)
+
+        cmd = ["flatpak", "install", "-y", "--system", REMOTE, *self.refs_to_install]
+        self.append_log("$ " + " ".join(cmd) + "\n\n")
+        threading.Thread(target=self._run_sync, args=(cmd,), daemon=True).start()
+
+    def _run_sync(self, cmd):
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1,
+            )
+            for line in proc.stdout:
+                GLib.idle_add(self.append_log, line)
+            code = proc.wait()
+        except (OSError, subprocess.SubprocessError) as exc:
+            GLib.idle_add(self.append_log, f"\n{exc}\n")
+            code = 1
+        GLib.idle_add(self._sync_done, code)
+
+    def _sync_done(self, code):
+        self.busy = False
+        self.spinner.stop()
+        self.spinner.set_visible(False)
+        if code != 0:
+            self.append_log(f"\nInstall failed (exit {code}).\n")
+            self.status.set_icon_name("dialog-error-symbolic")
+            self.status.set_title("Sync failed")
+            self.status.set_description(
+                "The extension may not be published for this driver yet, or "
+                "authorization was declined. See the output below."
+            )
+            self.sync_button.set_visible(True)
+            return
+        self.refresh()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    App().run(None)
