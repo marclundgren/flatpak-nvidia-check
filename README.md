@@ -94,6 +94,24 @@ The script is self-contained and can be run straight from the checkout:
 ./nvcheck-gui
 ```
 
+## Development
+
+`install.sh` copies the script, which is what you want for an ordinary install
+but means the installed copy and the checkout drift apart as soon as you edit
+either one. To work on the app while still launching it from your dock, symlink
+the installed path at the checkout instead:
+
+```sh
+ln -sfn "$PWD/nvcheck-gui" ~/.local/bin/nvcheck-gui
+ln -sfn "$PWD/dev.marc.NvCheck.svg" \
+        ~/.local/share/icons/hicolor/scalable/apps/dev.marc.NvCheck.svg
+```
+
+Edits then take effect the next time the app starts, with no reinstall step.
+The `.desktop` file still has to be a generated copy, since its `Exec=` line
+needs an absolute path substituted in — re-run `install.sh` if you change the
+template.
+
 ## Notes
 
 - Only **system** Flatpak installations are checked (`flatpak list --system`).
